@@ -1,4 +1,4 @@
-name: Build حال خوب Android APK
+name: Build signed حال خوب Android APK
 
 on:
   push:
@@ -27,9 +27,10 @@ concurrency:
 
 jobs:
   build:
-    name: Build and package Android installer
+    name: Build and sign release APK
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -45,72 +46,120 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Install Android SDK platform
+      - name: Install Android SDK platform and build tools
+        shell: bash
         run: |
+          set -euo pipefail
           SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "Android SDK command-line tools were not found on this runner."
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "Android SDK command-line tools were not found."
             exit 1
           fi
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           yes | "$SDKMANAGER" --licenses >/dev/null
           "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
+      - name: Check signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "Required GitHub Actions secret is missing: $name"
+              exit 1
+            fi
+          done
+
       - name: Install JavaScript dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Prepare web bundle
+      - name: Build web bundle
         run: npm run build:mobile
 
       - name: Generate native Android project
         run: npx cap add android
 
-      - name: Apply the original Haal Khoob app icon
+      - name: Apply original Haal Khoob app icon
         run: node scripts/apply-android-icons.mjs
 
       - name: Sync Capacitor project
         run: npx cap sync android
 
-      - name: Build installable debug APK
+      - name: Build unsigned release APK
+        working-directory: android
+        shell: bash
         run: |
-          chmod +x android/gradlew
-          cd android
-          ./gradlew --no-daemon assembleDebug
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon clean assembleRelease
 
-      - name: Package APK for phone transfer
+      - name: Align and sign release APK
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          KEYSTORE="$RUNNER_TEMP/haal-khoob-release.jks"
+          UNSIGNED_APK="$(find android/app/build/outputs/apk/release -type f -name '*release-unsigned.apk' | head -n 1)"
+
+          if [[ -z "$UNSIGNED_APK" || ! -f "$UNSIGNED_APK" ]]; then
+            echo "Release APK was not produced."
+            find android/app/build/outputs/apk -maxdepth 4 -type f -print || true
+            exit 1
+          fi
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk dist/haal-khoob.apk
-          cat > dist/راهنمای-نصب.txt <<'EOF'
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/haal-khoob-aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-type JKS \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out dist/haal-khoob.apk \
+            "$RUNNER_TEMP/haal-khoob-aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/haal-khoob.apk
+          rm -f "$KEYSTORE" "$RUNNER_TEMP/haal-khoob-aligned.apk"
+
+      - name: Create phone-install ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > dist/راهنمای-نصب.txt <<'TXT'
           نصب حال خوب روی گوشی اندروید
-
           1) فایل ZIP را استخراج کنید.
-          2) فایل haal-khoob.apk را به گوشی اندرویدی منتقل کنید.
-          3) فایل APK را در گوشی باز کنید.
-          4) اگر اندروید اجازه خواست، برای برنامه Files یا مرورگری که فایل را باز کرده، گزینه Install unknown apps / Allow from this source را فعال کنید.
-          5) دوباره APK را باز و Install را انتخاب کنید.
+          2) فایل haal-khoob.apk را به گوشی منتقل کنید.
+          3) فایل APK را باز و Install را انتخاب کنید.
+          4) در صورت درخواست اندروید، اجازه نصب از همان منبع را فعال کنید.
+          این نسخه با کلید Release اختصاصی پروژه امضا شده است.
+          TXT
+          (cd dist && zip -q haal-khoob-android-install.zip haal-khoob.apk راهنمای-نصب.txt)
 
-          این نسخه برای نصب مستقیم و آزمایش شخصی با امضای Debug ساخته شده است.
-          برای نصب نسخه جدید با امضای متفاوت، ممکن است لازم باشد نسخه قبلی را حذف کنید.
-          EOF
-          cd dist
-          zip -q haal-khoob-android-install.zip haal-khoob.apk راهنمای-نصب.txt
-
-      - name: Upload downloadable build artifact
+      - name: Upload signed build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: haal-khoob-android-install
+          name: haal-khoob-release-install
           path: |
             dist/haal-khoob.apk
             dist/haal-khoob-android-install.zip
           if-no-files-found: error
           retention-days: 90
 
-      - name: Publish APK and ZIP on GitHub Releases
+      - name: Publish signed APK and ZIP on GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           tag_name: android-v${{ github.run_number }}
-          name: حال خوب · نسخه اندروید ${{ github.run_number }}
+          name: حال خوب · نسخه انتشار ${{ github.run_number }}
           target_commitish: main
           files: |
             dist/haal-khoob.apk
