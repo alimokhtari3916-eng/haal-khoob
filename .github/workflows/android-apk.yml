@@ -1,3 +1,4 @@
+
 name: Build signed حال خوب Android APK
 
 on:
@@ -56,7 +57,11 @@ jobs:
             exit 1
           fi
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+
+          set +o pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null
+          set -o pipefail
+
           "$SDKMANAGER" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Check signing secrets
@@ -119,7 +124,9 @@ jobs:
 
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
           mkdir -p dist
+
           "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$RUNNER_TEMP/haal-khoob-aligned.apk"
+
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KEYSTORE" \
             --ks-type JKS \
@@ -128,7 +135,9 @@ jobs:
             --key-pass env:ANDROID_KEY_PASSWORD \
             --out dist/haal-khoob.apk \
             "$RUNNER_TEMP/haal-khoob-aligned.apk"
+
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs dist/haal-khoob.apk
+
           rm -f "$KEYSTORE" "$RUNNER_TEMP/haal-khoob-aligned.apk"
 
       - name: Create phone-install ZIP
@@ -143,6 +152,7 @@ jobs:
           4) در صورت درخواست اندروید، اجازه نصب از همان منبع را فعال کنید.
           این نسخه با کلید Release اختصاصی پروژه امضا شده است.
           TXT
+
           (cd dist && zip -q haal-khoob-android-install.zip haal-khoob.apk راهنمای-نصب.txt)
 
       - name: Upload signed build artifact
